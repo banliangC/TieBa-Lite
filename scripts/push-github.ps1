@@ -10,7 +10,25 @@ Write-Host ""
 Write-Host "目标仓库：https://github.com/banliangC/TieBa-Lite"
 Write-Host ""
 
-& git.exe push -u origin main
+$gitArgs = @()
+try {
+    $ie = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+    if ($ie -and $ie.ProxyEnable -eq 1 -and $ie.ProxyServer) {
+        $ps = [string]$ie.ProxyServer
+        if ($ps -match "https=([^;]+)") {
+            $ps = $Matches[1]
+        } elseif ($ps -match "http=([^;]+)") {
+            $ps = $Matches[1]
+        }
+        if ($ps -notmatch "^https?://") {
+            $ps = "http://$ps"
+        }
+        $gitArgs = @("-c", "http.proxy=$ps", "-c", "https.proxy=$ps")
+        Write-Host "检测到系统代理，已自动让 Git 走代理：$ps" -ForegroundColor DarkGray
+    }
+} catch {}
+
+& git.exe @gitArgs push -u origin main
 if ($LASTEXITCODE -ne 0) {
     Write-Host ""
     Write-Host "推送 main 分支失败，请截图发给助手排查。" -ForegroundColor Red
@@ -22,7 +40,7 @@ if ($LASTEXITCODE -ne 0) {
 $latestTag = (& git.exe describe --tags --abbrev=0 2>$null)
 if ($latestTag) {
     Write-Host "正在推送触发标签：$latestTag"
-    & git.exe push origin $latestTag
+    & git.exe @gitArgs push origin $latestTag
     if ($LASTEXITCODE -ne 0) {
         Write-Host ""
         Write-Host "代码已上传，但推送标签 $latestTag 失败（如果标签已存在可忽略，或去网页 Actions 手动点 Run workflow）。" -ForegroundColor Yellow
