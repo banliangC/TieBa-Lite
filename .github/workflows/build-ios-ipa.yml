@@ -1,0 +1,78 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build-ios-unsigned:
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Show environment versions
+        run: |
+          node -v
+          npm -v
+          xcodebuild -version
+
+      - name: Install dependencies
+        run: npm ci || npm install --no-audit --no-fund
+
+      - name: Generate iOS project (Expo Prebuild)
+        env:
+          CI: 'true'
+          EXPO_NO_TELEMETRY: '1'
+        run: npx expo prebuild --platform ios --non-interactive --no-install
+
+      - name: Install CocoaPods
+        working-directory: ios
+        run: pod install
+
+      - name: Build unsigned Release app
+        shell: bash
+        env:
+          CI: 'true'
+          EXPO_NO_TELEMETRY: '1'
+        run: |
+          set -euo pipefail
+          WORKSPACE="$(ls -d ios/*.xcworkspace | head -n 1)"
+          SCHEME="$(xcodebuild -workspace "$WORKSPACE" -list -json | python3 -c "import json,sys; s=json.load(sys.stdin).get('workspace',{}).get('schemes',[]); p=[x for x in s if x=='QingBa']; f=[x for x in s if not x.startswith('Pods-')]; print((p or f or s)[0])")"
+          echo "Using workspace: $WORKSPACE"
+          echo "Using scheme: $SCHEME"
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO
+
+          APP_PATH="$(ls -d build/Build/Products/Release-iphoneos/*.app | head -n 1)"
+          echo "Found built app: $APP_PATH"
+          mkdir -p ipa_out/Payload
+          cp -R "$APP_PATH" ipa_out/Payload/
+          cd ipa_out
+          zip -r ../qingba-unsigned.ipa Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qingba-unsigned-ipa
+          path: qingba-unsigned.ipa
+          retention-days: 14
