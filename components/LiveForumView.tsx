@@ -1,8 +1,15 @@
 import { Ionicons } from '@expo/vector-icons';
+import { BlurView } from 'expo-blur';
+import {
+  GlassView,
+  isGlassEffectAPIAvailable,
+  isLiquidGlassAvailable,
+} from 'expo-glass-effect';
 import { router } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Platform,
   Pressable,
@@ -10,17 +17,27 @@ import {
   StyleSheet,
   Text,
   View,
+  type ViewStyle,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { ForumAvatar } from '@/components/ForumBadge';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
+import { LiveComposeModal } from '@/components/LiveComposeModal';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { ThreadCard } from '@/components/ThreadCard';
+import { saveThreadPreview } from '@/lib/threadPreviewCache';
 import { fetchLiveForum, TiebaApiError } from '@/services/tiebaApi';
+import {
+  type LiveWriteResult,
+  submitLiveThread,
+} from '@/services/tiebaWriteService';
 import { useApp } from '@/store/AppContext';
 import { RADIUS } from '@/theme/palette';
 import type { TiebaForum, TiebaMedia, TiebaThread } from '@/types/tieba';
+
+const USE_NATIVE_LIQUID_GLASS =
+  isLiquidGlassAvailable() && isGlassEffectAPIAvailable();
 
 type FilterTab = 'all' | 'elite' | 'pinned';
 
@@ -35,6 +52,8 @@ export function LiveForumView({ keyword }: LiveForumViewProps) {
     savedLiveKeywords,
     toggleSavedLiveKeyword,
     updateForumAvatar,
+    triggerHaptic,
+    session,
   } = useApp();
   const insets = useSafeAreaInsets();
 
@@ -49,6 +68,8 @@ export function LiveForumView({ keyword }: LiveForumViewProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [needsVerify, setNeedsVerify] = useState(false);
+  const [composeVisible, setComposeVisible] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
   const [viewer, setViewer] = useState<{
     visible: boolean;
     media: TiebaMedia[];
@@ -58,6 +79,42 @@ export function LiveForumView({ keyword }: LiveForumViewProps) {
   const loadingMoreRef = useRef(false);
   const cleanKw = keyword.replace(/吧$/, '').trim();
   const isSaved = savedLiveKeywords.includes(cleanKw);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 1900);
+  }, []);
+
+  const handleSubmitThread = useCallback(
+    async ({
+      title,
+      content,
+    }: {
+      title: string;
+      content: string;
+    }): Promise<LiveWriteResult> => {
+      return submitLiveThread({
+        forumId: forum?.numericId || '',
+        forumName: forum?.name || cleanKw,
+        title,
+        content,
+        nameShow: session.isLoggedIn ? session.displayName : '',
+      });
+    },
+    [cleanKw, forum?.name, forum?.numericId, session.displayName, session.isLoggedIn]
+  );
+
+  const openCompose = () => {
+    if (Platform.OS === 'web') {
+      Alert.alert(
+        '暂不支持网页预览发帖',
+        '电脑浏览器预览无法直连百度贴吧发帖接口，请在 iPhone 的 Expo Go 中使用。'
+      );
+      return;
+    }
+    triggerHaptic('light');
+    setComposeVisible(true);
+  };
 
   const loadInitial = useCallback(
     async (isPull = false) => {
@@ -370,12 +427,13 @@ export function LiveForumView({ keyword }: LiveForumViewProps) {
             <ThreadCard
               thread={item}
               hideForumName
-              onPress={() =>
+              onPress={() => {
+                saveThreadPreview(item, forum?.avatarUrl, forum?.numericId);
                 router.push({
                   pathname: '/thread/[id]',
                   params: { id: item.id },
-                })
-              }
+                });
+              }}
               onPressMedia={(media, index) =>
                 setViewer({ visible: true, media, index })
               }
@@ -400,7 +458,7 @@ export function LiveForumView({ keyword }: LiveForumViewProps) {
           showsVerticalScrollIndicator={false}
           contentContainerStyle={[
             styles.content,
-            { paddingBottom: Math.max(insets.bottom, 24) + 28 },
+            { paddingBottom: Math.max(insets.bottom, 24) + 84 },
           ]}
           refreshControl={
             <RefreshControl
@@ -411,6 +469,117 @@ export function LiveForumView({ keyword }: LiveForumViewProps) {
           }
         />
       )}
+
+      {/* Floating Liquid Glass Compose Button */}
+      {USE_NATIVE_LIQUID_GLASS ? (
+        <GlassView
+          glassEffectStyle="regular"
+          isInteractive
+          colorScheme={palette.isDark ? 'dark' : 'light'}
+          style={[
+            styles.nativeFabGlass,
+            {
+              bottom:
+                Math.max(insets.bottom, 18) + (Platform.OS === 'ios' ? 4 : 8),
+            },
+          ]}>
+          <Pressable onPress={openCompose} style={styles.nativeFabInner}>
+            <Ionicons name="create-outline" size={20} color={palette.accent} />
+            <Text style={[styles.fabText, { color: palette.accent }]}>发帖</Text>
+          </Pressable>
+        </GlassView>
+      ) : (
+        <Pressable
+          onPress={openCompose}
+          style={({ pressed }) => [
+            styles.fabShadow,
+            {
+              bottom:
+                Math.max(insets.bottom, 18) + (Platform.OS === 'ios' ? 4 : 8),
+              shadowOpacity: palette.isDark ? 0.5 : 0.16,
+              transform: [{ scale: pressed ? 0.94 : 1 }],
+            },
+          ]}>
+          <View
+            style={[
+              styles.fabGlass,
+              {
+                backgroundColor: palette.isDark
+                  ? 'rgba(38, 38, 44, 0.56)'
+                  : 'rgba(255, 255, 255, 0.64)',
+                borderColor: palette.isDark
+                  ? 'rgba(255, 255, 255, 0.14)'
+                  : 'rgba(15, 23, 42, 0.09)',
+              },
+              Platform.OS === 'web'
+                ? ({
+                    backdropFilter: 'blur(26px) saturate(190%)',
+                    WebkitBackdropFilter: 'blur(26px) saturate(190%)',
+                    boxShadow: palette.isDark
+                      ? '0 10px 26px rgba(0, 0, 0, 0.48)'
+                      : '0 8px 24px rgba(15, 23, 42, 0.12)',
+                  } as unknown as ViewStyle)
+                : undefined,
+            ]}>
+            {Platform.OS !== 'android' ? (
+              <BlurView
+                intensity={palette.isDark ? 72 : 84}
+                tint={palette.blurTint}
+                style={StyleSheet.absoluteFill}
+              />
+            ) : (
+              <View
+                style={[
+                  StyleSheet.absoluteFill,
+                  {
+                    backgroundColor: palette.isDark
+                      ? 'rgba(28, 28, 32, 0.92)'
+                      : 'rgba(250, 250, 252, 0.94)',
+                  },
+                ]}
+              />
+            )}
+            <View
+              pointerEvents="none"
+              style={[
+                StyleSheet.absoluteFill,
+                {
+                  backgroundColor: palette.isDark
+                    ? 'rgba(10, 132, 255, 0.14)'
+                    : 'rgba(0, 122, 255, 0.07)',
+                },
+              ]}
+            />
+            <Ionicons name="create-outline" size={20} color={palette.accent} />
+            <Text style={[styles.fabText, { color: palette.accent }]}>发帖</Text>
+          </View>
+        </Pressable>
+      )}
+
+      {toast ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.toastWrap,
+            { bottom: Math.max(insets.bottom, 18) + 64 },
+          ]}>
+          <Text style={styles.toastText}>{toast}</Text>
+        </View>
+      ) : null}
+
+      <LiveComposeModal
+        visible={composeVisible}
+        forumName={forum?.name || cleanKw}
+        forumId={forum?.numericId || ''}
+        onClose={() => setComposeVisible(false)}
+        onSubmit={handleSubmitThread}
+        onSuccess={() => {
+          showToast('发帖成功，正在刷新列表');
+          setTimeout(() => {
+            void loadInitial(true);
+          }, 700);
+        }}
+      />
 
       <ImageViewerModal
         visible={viewer.visible}
@@ -551,5 +720,54 @@ const styles = StyleSheet.create({
   footerText: {
     fontSize: 12.5,
     fontWeight: '500',
+  },
+  nativeFabGlass: {
+    position: 'absolute',
+    right: 18,
+    borderRadius: RADIUS.pill,
+  },
+  nativeFabInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 19,
+    paddingVertical: 12,
+  },
+  fabShadow: {
+    position: 'absolute',
+    right: 18,
+    borderRadius: RADIUS.pill,
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowRadius: 16,
+    elevation: 10,
+  },
+  fabGlass: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 19,
+    paddingVertical: 12,
+    borderRadius: RADIUS.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  fabText: {
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  toastWrap: {
+    position: 'absolute',
+    alignSelf: 'center',
+    backgroundColor: 'rgba(28, 28, 30, 0.88)',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: RADIUS.pill,
+  },
+  toastText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '600',
   },
 });

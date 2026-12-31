@@ -7,10 +7,12 @@ import {
   isLiquidGlassAvailable,
 } from 'expo-glass-effect';
 import { router } from 'expo-router';
+import * as WebBrowser from 'expo-web-browser';
 import React, {
   type ComponentRef,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -18,23 +20,36 @@ import {
   ActivityIndicator,
   Alert,
   FlatList,
+  Keyboard,
+  KeyboardAvoidingView,
   Platform,
   Pressable,
   RefreshControl,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { EmojiBar } from '@/components/EmojiBar';
 import { ForumAvatar, LevelBadge } from '@/components/ForumBadge';
 import { ImageViewerModal } from '@/components/ImageViewerModal';
 import { MediaCard } from '@/components/MediaCard';
+import { RichTiebaText } from '@/components/RichTiebaText';
 import { SubReplySheet } from '@/components/SubReplySheet';
 import {
   TiebaJsonBridge,
   type TiebaJsonBridgeHandle,
 } from '@/components/TiebaJsonBridge';
+import {
+  type LiveWriteResult,
+  submitLiveReply,
+} from '@/services/tiebaWriteService';
+import {
+  getThreadPreview,
+  updateThreadPreviewMeta,
+} from '@/lib/threadPreviewCache';
 import {
   buildGetPbDataPath,
   fetchLiveThread,
@@ -55,7 +70,8 @@ interface LiveThreadViewProps {
 }
 
 export function LiveThreadView({ tid }: LiveThreadViewProps) {
-  const { palette, fontMultiplier, triggerHaptic, updateForumAvatar } = useApp();
+  const { palette, fontMultiplier, triggerHaptic, updateForumAvatar, session } =
+    useApp();
   const insets = useSafeAreaInsets();
   const listRef = useRef<ComponentRef<typeof FlatList<ThreadFloor>>>(null);
   const bridgeRef = useRef<TiebaJsonBridgeHandle>(null);
@@ -63,7 +79,7 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
   const [onlyLZ, setOnlyLZ] = useState(false);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [meta, setMeta] = useState<Omit<LiveThreadResult, 'floors'> | null>(
-    null
+    () => getThreadPreview(tid)
   );
   const [floors, setFloors] = useState<ThreadFloor[]>([]);
   const [page, setPage] = useState(1);
@@ -77,6 +93,9 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
   const [activeFloorId, setActiveFloorId] = useState<string | null>(null);
   const [showTopBtn, setShowTopBtn] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [showReplyEmoji, setShowReplyEmoji] = useState(false);
+  const [sendingReply, setSendingReply] = useState(false);
   const [viewer, setViewer] = useState<{
     visible: boolean;
     media: TiebaMedia[];
@@ -85,6 +104,16 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
 
   const loadingMoreRef = useRef(false);
   const debugLogRef = useRef<string[]>([]);
+  const prevTidRef = useRef(tid);
+  const prevFilterRef = useRef({ onlyLZ, sortOrder });
+
+  useEffect(() => {
+    if (prevTidRef.current !== tid) {
+      prevTidRef.current = tid;
+      setMeta(getThreadPreview(tid));
+      setFloors([]);
+    }
+  }, [tid]);
 
   const fetchPage = useCallback(
     async (
@@ -175,32 +204,100 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
           updateForumAvatar(rest.forumName, rest.forumAvatarUrl);
         }
         setMeta((prev) => {
-          if (
-            prev &&
-            prev.tid === rest.tid &&
+          if (!prev || prev.tid !== rest.tid) {
+            updateThreadPreviewMeta(rest);
+            return rest;
+          }
+
+          // 参考官方贴吧/X：保留首帧已渲染并缓存好的头像、贴吧图标和首楼图片实例与 URL，
+          // 避免仅因接口返回不同签名 token / CDN 参数导致图片卸载重绘闪一下。
+          const keptMainAvatarUrl = prev.mainAvatarUrl || rest.mainAvatarUrl;
+          const keptForumAvatarUrl = prev.forumAvatarUrl || rest.forumAvatarUrl;
+          const keptMainContent =
+            rest.mainContent && rest.mainContent !== rest.title
+              ? rest.mainContent
+              : prev.mainContent && prev.mainContent !== prev.title
+              ? prev.mainContent
+              : rest.mainContent;
+
+          let mergedMedia = rest.mainMedia;
+          if (prev.mainMedia.length > 0 && rest.mainMedia.length > 0) {
+            const existing = prev.mainMedia;
+            const reused = rest.mainMedia.map((item, idx) => {
+              const prevItem = existing[idx];
+              if (
+                prevItem &&
+                prevItem.type === 'image' &&
+                prevItem.uri &&
+                item.type === 'image' &&
+                item.uri
+              ) {
+                return prevItem;
+              }
+              return item;
+            });
+            const sameRefs =
+              reused.length === existing.length &&
+              reused.every((it, idx) => it === existing[idx]);
+            mergedMedia = sameRefs ? existing : reused;
+          } else if (prev.mainMedia.length > 0 && rest.mainMedia.length === 0) {
+            mergedMedia = prev.mainMedia;
+          }
+
+          const isDescMissingMain =
             order === 'desc' &&
             rest.mainContent === rest.title &&
-            prev.mainContent !== prev.title
-          ) {
-            return {
-              ...rest,
-              mainAuthor: prev.mainAuthor,
-              mainAvatarChar: prev.mainAvatarChar,
-              mainAvatarBg: prev.mainAvatarBg,
-              mainAvatarUrl: prev.mainAvatarUrl || rest.mainAvatarUrl,
-              mainLevel: prev.mainLevel || rest.mainLevel,
-              mainTime: prev.mainTime,
-              mainContent: prev.mainContent,
-              mainMedia:
-                prev.mainMedia.length > 0 ? prev.mainMedia : rest.mainMedia,
-            };
+            prev.mainContent !== prev.title;
+
+          const next: Omit<LiveThreadResult, 'floors'> = isDescMissingMain
+            ? {
+                ...rest,
+                forumAvatarUrl: keptForumAvatarUrl,
+                mainAuthor: prev.mainAuthor,
+                mainAvatarChar: prev.mainAvatarChar,
+                mainAvatarBg: prev.mainAvatarBg,
+                mainAvatarUrl: keptMainAvatarUrl,
+                mainLevel: prev.mainLevel || rest.mainLevel,
+                mainTime: prev.mainTime,
+                mainContent: prev.mainContent,
+                mainMedia: prev.mainMedia,
+              }
+            : {
+                ...rest,
+                forumAvatarUrl: keptForumAvatarUrl,
+                mainAvatarUrl: keptMainAvatarUrl,
+                mainContent: keptMainContent,
+                mainMedia: mergedMedia,
+              };
+
+          const unchanged =
+            prev.title === next.title &&
+            prev.forumName === next.forumName &&
+            prev.numericForumId === next.numericForumId &&
+            prev.forumAvatarUrl === next.forumAvatarUrl &&
+            prev.mainAuthor === next.mainAuthor &&
+            prev.mainAvatarUrl === next.mainAvatarUrl &&
+            prev.mainLevel === next.mainLevel &&
+            prev.mainTime === next.mainTime &&
+            prev.mainContent === next.mainContent &&
+            prev.mainMedia === next.mainMedia &&
+            prev.views === next.views &&
+            prev.repliesCount === next.repliesCount;
+
+          if (unchanged) {
+            return prev;
           }
-          return rest;
+          updateThreadPreviewMeta(next);
+          return next;
         });
         setFloors(sortedFloors);
         setPage(effectivePage);
         setHasMore(order === 'desc' ? effectivePage > 1 : res.hasMore);
-        if (!isPull) {
+        const filterChanged =
+          prevFilterRef.current.onlyLZ !== lzFlag ||
+          prevFilterRef.current.sortOrder !== order;
+        prevFilterRef.current = { onlyLZ: lzFlag, sortOrder: order };
+        if (!isPull && filterChanged) {
           listRef.current?.scrollToOffset({ offset: 0, animated: false });
         }
       } catch (e) {
@@ -286,19 +383,195 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
     ? floors.find((fl) => fl.id === activeFloorId) ?? null
     : null;
 
-  const handleCopy = async (text: string, label: string) => {
-    try {
-      await Clipboard.setStringAsync(text);
-      triggerHaptic('light');
-      setToast(`已复制${label}`);
-      setTimeout(() => setToast(null), 1600);
-    } catch {
-      setToast('复制失败');
-      setTimeout(() => setToast(null), 1600);
-    }
-  };
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 1900);
+  }, []);
 
-  const renderHeader = () => {
+  const handleCopy = useCallback(
+    async (text: string, label: string) => {
+      try {
+        await Clipboard.setStringAsync(text);
+        triggerHaptic('light');
+        showToast(`已复制${label}`);
+      } catch {
+        showToast('复制失败');
+      }
+    },
+    [showToast, triggerHaptic]
+  );
+
+  const handleWriteFailure = useCallback(
+    (res: LiveWriteResult, closeSheetFirst = false) => {
+      if (res.needsInstall) {
+        Alert.alert('需要安装新版清吧', res.message, [
+          {
+            text: '知道了',
+            style: 'cancel',
+            onPress: () => {
+              if (closeSheetFirst) setActiveFloorId(null);
+            },
+          },
+        ]);
+        return;
+      }
+      if (res.needsLogin) {
+        Alert.alert('需要登录百度账号', res.message, [
+          { text: '取消', style: 'cancel' },
+          {
+            text: '去登录',
+            onPress: () => {
+              if (closeSheetFirst) setActiveFloorId(null);
+              router.push('/login');
+            },
+          },
+        ]);
+        return;
+      }
+      if (res.needsVerify) {
+        const officialUrl = `https://tieba.baidu.com/p/${tid}`;
+        Alert.alert('需要安全验证', res.message, [
+          { text: '取消', style: 'cancel' },
+          {
+            text: '去官方页确认',
+            onPress: () => {
+              if (closeSheetFirst) setActiveFloorId(null);
+              void WebBrowser.openBrowserAsync(officialUrl);
+            },
+          },
+        ]);
+        return;
+      }
+      if (!closeSheetFirst) {
+        Alert.alert('回复未成功', res.message || '请稍后重试');
+      }
+    },
+    [tid]
+  );
+
+  const handleSendReply = useCallback(async () => {
+    const trimmed = replyDraft.trim();
+    if (!trimmed || sendingReply) return;
+    if (Platform.OS === 'web') {
+      Alert.alert(
+        '暂不支持网页预览回帖',
+        '电脑浏览器预览无法直连百度贴吧回帖接口，请在 iPhone 的 Expo Go 中使用。'
+      );
+      return;
+    }
+    if (!meta?.numericForumId) {
+      Alert.alert('请稍候', '帖子所属贴吧信息尚未加载完成，请稍后再试。');
+      return;
+    }
+
+    setSendingReply(true);
+    try {
+      const res = await submitLiveReply({
+        tid,
+        forumId: meta.numericForumId,
+        forumName: meta.forumName,
+        content: trimmed,
+        nameShow: session.isLoggedIn ? session.displayName : '',
+      });
+      if (res.ok) {
+        triggerHaptic('success');
+        setReplyDraft('');
+        setShowReplyEmoji(false);
+        Keyboard.dismiss();
+        showToast('回复成功，正在刷新楼层');
+        setTimeout(() => {
+          void loadInitial(onlyLZ, sortOrder, true);
+        }, 700);
+        return;
+      }
+      handleWriteFailure(res, false);
+    } catch (e) {
+      Alert.alert(
+        '回复失败',
+        e instanceof Error ? e.message : '网络请求异常，请稍后重试'
+      );
+    } finally {
+      setSendingReply(false);
+    }
+  }, [
+    handleWriteFailure,
+    loadInitial,
+    meta?.forumName,
+    meta?.numericForumId,
+    onlyLZ,
+    replyDraft,
+    sendingReply,
+    session.displayName,
+    session.isLoggedIn,
+    showToast,
+    sortOrder,
+    tid,
+    triggerHaptic,
+  ]);
+
+  const handleSendLiveSubReply = useCallback(
+    async (
+      text: string,
+      replyTo?: { name: string; id?: string; userId?: string }
+    ): Promise<LiveWriteResult> => {
+      if (!activeFloor) {
+        return { ok: false, message: '未找到要回复的楼层' };
+      }
+      if (!meta?.numericForumId) {
+        return {
+          ok: false,
+          message: '帖子所属贴吧信息尚未加载完成，请稍后再试',
+        };
+      }
+
+      const content = replyTo?.name ? `回复 ${replyTo.name}：${text}` : text;
+      const res = await submitLiveReply({
+        tid,
+        forumId: meta.numericForumId,
+        forumName: meta.forumName,
+        content,
+        nameShow: session.isLoggedIn ? session.displayName : '',
+        postId: activeFloor.id,
+        subPostId:
+          replyTo?.id && /^\d+$/.test(replyTo.id) ? replyTo.id : undefined,
+        replyUserId:
+          replyTo?.userId && /^\d+$/.test(replyTo.userId)
+            ? replyTo.userId
+            : undefined,
+      });
+
+      if (res.ok) {
+        triggerHaptic('success');
+        showToast('回复成功，正在刷新楼层');
+        setTimeout(() => {
+          void loadInitial(onlyLZ, sortOrder, true);
+        }, 700);
+        return res;
+      }
+
+      handleWriteFailure(res, true);
+      return res;
+    },
+    [
+      activeFloor,
+      handleWriteFailure,
+      loadInitial,
+      meta?.forumName,
+      meta?.numericForumId,
+      onlyLZ,
+      session.displayName,
+      session.isLoggedIn,
+      showToast,
+      sortOrder,
+      tid,
+      triggerHaptic,
+    ]
+  );
+
+  // 关键：FlatList 的 ListHeaderComponent 若传入每次渲染新建的函数引用，
+  // 每次 setState（如 floors 加载完成、滚动显示返回顶部按钮）都会把整块首楼卸载重挂载导致头像和图片闪一下。
+  // 改为传入 React Element（useMemo），React 会原地复用首楼组件与已加载图片，彻底消除闪烁！
+  const headerElement = useMemo(() => {
     if (!meta) return null;
     return (
       <View style={styles.headerBlock}>
@@ -375,7 +648,9 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
             </Pressable>
           </View>
 
-          <Text
+          <RichTiebaText
+            text={meta.mainContent}
+            emojiSize={Math.round(19 * fontMultiplier)}
             style={[
               styles.bodyText,
               {
@@ -383,17 +658,16 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
                 fontSize: 15.5 * fontMultiplier,
                 lineHeight: 24.5 * fontMultiplier,
               },
-            ]}>
-            {meta.mainContent}
-          </Text>
+            ]}
+          />
 
           {meta.mainMedia.length > 0 && (
             <View style={{ gap: 10 }}>
               {meta.mainMedia.map((m, idx) => (
                 <MediaCard
-                  key={m.id}
+                  key={`main-img-${idx}`}
                   media={m}
-                  height={210}
+                  naturalRatio
                   onPress={() =>
                     setViewer({
                       visible: true,
@@ -473,7 +747,16 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
         </View>
       </View>
     );
-  };
+  }, [
+    meta,
+    palette,
+    fontMultiplier,
+    floors.length,
+    sortOrder,
+    onlyLZ,
+    handleCopy,
+    triggerHaptic,
+  ]);
 
   const renderFloor = ({
     item: fl,
@@ -568,19 +851,35 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
                 {fl.location ? ` · ${fl.location}` : ''}
               </Text>
             </View>
-            <Pressable
-              onPress={() => handleCopy(fl.content, `${fl.floorNumber}楼`)}
-              hitSlop={8}>
-              <Ionicons
-                name="copy-outline"
-                size={15}
-                color={palette.textTertiary}
-              />
-            </Pressable>
+            <View style={styles.floorActions}>
+              <Pressable
+                onPress={() => {
+                  triggerHaptic('light');
+                  setActiveFloorId(fl.id);
+                }}
+                hitSlop={8}>
+                <Ionicons
+                  name="chatbubble-outline"
+                  size={14.5}
+                  color={palette.textTertiary}
+                />
+              </Pressable>
+              <Pressable
+                onPress={() => handleCopy(fl.content, `${fl.floorNumber}楼`)}
+                hitSlop={8}>
+                <Ionicons
+                  name="copy-outline"
+                  size={15}
+                  color={palette.textTertiary}
+                />
+              </Pressable>
+            </View>
           </View>
 
           {fl.content ? (
-            <Text
+            <RichTiebaText
+              text={fl.content}
+              emojiSize={Math.round(18.5 * fontMultiplier)}
               style={[
                 styles.floorContent,
                 {
@@ -588,9 +887,8 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
                   fontSize: 15 * fontMultiplier,
                   lineHeight: 22.5 * fontMultiplier,
                 },
-              ]}>
-              {fl.content}
-            </Text>
+              ]}
+            />
           ) : null}
 
           {fl.media && fl.media.length > 0 && (
@@ -599,7 +897,7 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
                 <MediaCard
                   key={m.id}
                   media={m}
-                  height={150}
+                  naturalRatio
                   onPress={() =>
                     setViewer({
                       visible: true,
@@ -623,22 +921,28 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
                 },
               ]}>
               {fl.subReplies.slice(0, 2).map((sr) => (
-                <Text
+                <RichTiebaText
                   key={sr.id}
                   numberOfLines={2}
+                  text={sr.content}
+                  emojiSize={Math.round(16.5 * fontMultiplier)}
+                  prefix={
+                    <>
+                      <Text style={{ color: palette.accent, fontWeight: '600' }}>
+                        {sr.author.nickname}
+                        {sr.isLZ ? ' (楼主)' : ''}
+                      </Text>
+                      ：
+                    </>
+                  }
                   style={[
                     styles.subText,
                     {
                       color: palette.text,
                       fontSize: 13.5 * fontMultiplier,
                     },
-                  ]}>
-                  <Text style={{ color: palette.accent, fontWeight: '600' }}>
-                    {sr.author.nickname}
-                    {sr.isLZ ? ' (楼主)' : ''}
-                  </Text>
-                  ：{sr.content}
-                </Text>
+                  ]}
+                />
               ))}
               <Text
                 style={{
@@ -655,8 +959,9 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
     );
   };
 
-  const renderFooter = () => {
-    if (!meta) return null;
+  const footerElement = useMemo(() => {
+    if (!meta || (loading && floors.length === 0)) return null;
+    if (errorMsg && floors.length === 0) return null;
     if (loadingMore) {
       return (
         <View style={styles.footerWrap}>
@@ -692,10 +997,24 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
         </Text>
       </View>
     );
-  };
+  }, [
+    meta,
+    loading,
+    floors.length,
+    errorMsg,
+    loadingMore,
+    loadMoreError,
+    hasMore,
+    loadMore,
+    palette.accent,
+    palette.danger,
+    palette.textTertiary,
+  ]);
 
   return (
-    <View style={[styles.screen, { backgroundColor: palette.background }]}>
+    <KeyboardAvoidingView
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      style={[styles.screen, { backgroundColor: palette.background }]}>
       {/* Sticky Native iOS Header */}
       <View
         style={[
@@ -817,30 +1136,161 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
           data={floors}
           keyExtractor={(item) => item.id}
           renderItem={renderFloor}
-          ListHeaderComponent={renderHeader}
-          ListFooterComponent={renderFooter}
+          ListHeaderComponent={headerElement ?? undefined}
+          ListFooterComponent={footerElement ?? undefined}
           ListEmptyComponent={
-            <View
-              style={[
-                styles.emptyFloors,
-                {
-                  backgroundColor: palette.surface,
-                  borderColor: palette.separator,
-                },
-              ]}>
-              <Text style={{ color: palette.textSecondary, fontSize: 13.5 }}>
-                {onlyLZ ? '楼主暂时没有其他回复' : '暂时没有其他回复'}
-              </Text>
-            </View>
+            loading ? (
+              <View style={styles.skeletonWrap}>
+                <View
+                  style={[
+                    styles.loadingPillCard,
+                    {
+                      backgroundColor: palette.surface,
+                      borderColor: palette.separator,
+                    },
+                  ]}>
+                  <ActivityIndicator size="small" color={palette.accent} />
+                  <Text
+                    style={{
+                      color: palette.textSecondary,
+                      fontSize: 13,
+                      fontWeight: '500',
+                    }}>
+                    正在加载楼层回复...
+                  </Text>
+                </View>
+                {[0, 1].map((i) => (
+                  <View
+                    key={i}
+                    style={[
+                      styles.floorCard,
+                      {
+                        backgroundColor: palette.surface,
+                        borderColor: palette.separator,
+                      },
+                    ]}>
+                    <View style={styles.skeletonHeader}>
+                      <View
+                        style={[
+                          styles.skeletonAvatar,
+                          { backgroundColor: palette.inputBg },
+                        ]}
+                      />
+                      <View style={styles.skeletonMeta}>
+                        <View
+                          style={[
+                            styles.skeletonBar,
+                            { width: '34%', backgroundColor: palette.inputBg },
+                          ]}
+                        />
+                        <View
+                          style={[
+                            styles.skeletonBar,
+                            {
+                              width: '22%',
+                              height: 9,
+                              backgroundColor: palette.inputBg,
+                            },
+                          ]}
+                        />
+                      </View>
+                    </View>
+                    <View
+                      style={[
+                        styles.skeletonBar,
+                        {
+                          width: i === 0 ? '88%' : '72%',
+                          height: 12,
+                          marginLeft: 42,
+                          backgroundColor: palette.inputBg,
+                        },
+                      ]}
+                    />
+                    <View
+                      style={[
+                        styles.skeletonBar,
+                        {
+                          width: i === 0 ? '60%' : '48%',
+                          height: 12,
+                          marginLeft: 42,
+                          backgroundColor: palette.inputBg,
+                        },
+                      ]}
+                    />
+                  </View>
+                ))}
+              </View>
+            ) : errorMsg ? (
+              <View
+                style={[
+                  styles.emptyFloors,
+                  {
+                    backgroundColor: palette.surface,
+                    borderColor: palette.separator,
+                    paddingHorizontal: 20,
+                    gap: 10,
+                  },
+                ]}>
+                <Text
+                  style={{
+                    color: palette.textSecondary,
+                    fontSize: 13.5,
+                    textAlign: 'center',
+                  }}>
+                  {errorMsg}
+                </Text>
+                <View style={styles.actionRow}>
+                  <Pressable
+                    onPress={() => loadInitial(onlyLZ, sortOrder)}
+                    style={[
+                      styles.primaryBtn,
+                      { backgroundColor: palette.accent },
+                    ]}>
+                    <Text style={styles.primaryBtnText}>重试加载楼层</Text>
+                  </Pressable>
+                  {needsVerify && (
+                    <Pressable
+                      onPress={() => router.push('/login')}
+                      style={[
+                        styles.primaryBtn,
+                        { backgroundColor: palette.accentSoft },
+                      ]}>
+                      <Text
+                        style={[
+                          styles.primaryBtnText,
+                          { color: palette.accent },
+                        ]}>
+                        登录 / 验证
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            ) : (
+              <View
+                style={[
+                  styles.emptyFloors,
+                  {
+                    backgroundColor: palette.surface,
+                    borderColor: palette.separator,
+                  },
+                ]}>
+                <Text style={{ color: palette.textSecondary, fontSize: 13.5 }}>
+                  {onlyLZ ? '楼主暂时没有其他回复' : '暂时没有其他回复'}
+                </Text>
+              </View>
+            )
           }
           onEndReached={loadMore}
           onEndReachedThreshold={0.45}
           onScroll={(e) => setShowTopBtn(e.nativeEvent.contentOffset.y > 260)}
           scrollEventThrottle={32}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
           contentContainerStyle={[
             styles.content,
-            { paddingBottom: Math.max(insets.bottom, 24) + 32 },
+            { paddingBottom: 24 },
           ]}
           refreshControl={
             <RefreshControl
@@ -852,6 +1302,88 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
         />
       )}
 
+      {/* Sticky Bottom Reply Bar */}
+      {meta ? (
+        <View
+          style={[
+            styles.replyBar,
+            {
+              backgroundColor: palette.surface,
+              borderTopColor: palette.separator,
+              paddingBottom: Math.max(insets.bottom, 10),
+            },
+          ]}>
+          {showReplyEmoji ? (
+            <View style={styles.replyEmojiRow}>
+              <EmojiBar
+                onInsert={(token) => setReplyDraft((prev) => `${prev}${token}`)}
+              />
+            </View>
+          ) : null}
+          <View style={styles.replyInputRow}>
+            <Pressable
+              onPress={() => {
+                triggerHaptic('light');
+                setShowReplyEmoji((v) => !v);
+              }}
+              disabled={sendingReply}
+              hitSlop={6}
+              style={[
+                styles.replyEmojiBtn,
+                {
+                  backgroundColor: showReplyEmoji
+                    ? palette.accentSoft
+                    : palette.inputBg,
+                },
+              ]}>
+              <Ionicons
+                name={showReplyEmoji ? 'happy' : 'happy-outline'}
+                size={20}
+                color={showReplyEmoji ? palette.accent : palette.textSecondary}
+              />
+            </Pressable>
+            <TextInput
+              value={replyDraft}
+              onChangeText={setReplyDraft}
+              editable={!sendingReply}
+              placeholder="说点什么，回复楼主..."
+              placeholderTextColor={palette.textTertiary}
+              style={[
+                styles.replyInput,
+                {
+                  backgroundColor: palette.inputBg,
+                  color: palette.text,
+                },
+              ]}
+              onSubmitEditing={handleSendReply}
+              returnKeyType="send"
+            />
+            <Pressable
+              onPress={handleSendReply}
+              disabled={!replyDraft.trim() || sendingReply}
+              style={[
+                styles.replySendBtn,
+                {
+                  backgroundColor:
+                    replyDraft.trim() && !sendingReply
+                      ? palette.accent
+                      : palette.inputBg,
+                },
+              ]}>
+              {sendingReply ? (
+                <ActivityIndicator size="small" color={palette.accent} />
+              ) : (
+                <Ionicons
+                  name="arrow-up"
+                  size={18}
+                  color={replyDraft.trim() ? '#FFFFFF' : palette.textTertiary}
+                />
+              )}
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
       {/* Native Liquid Glass Back-to-Top */}
       {showTopBtn &&
         (USE_NATIVE_LIQUID_GLASS ? (
@@ -861,7 +1393,10 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
             colorScheme={palette.isDark ? 'dark' : 'light'}
             style={[
               styles.topFabNative,
-              { bottom: Math.max(insets.bottom, 16) + 12 },
+              {
+                bottom:
+                  Math.max(insets.bottom, 10) + (meta ? 70 : 18),
+              },
             ]}>
             <Pressable
               onPress={() => {
@@ -881,7 +1416,8 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
             style={[
               styles.topFabFallback,
               {
-                bottom: Math.max(insets.bottom, 16) + 12,
+                bottom:
+                  Math.max(insets.bottom, 10) + (meta ? 70 : 18),
                 backgroundColor: palette.isDark
                   ? 'rgba(38, 38, 44, 0.56)'
                   : 'rgba(255, 255, 255, 0.68)',
@@ -906,7 +1442,10 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
           pointerEvents="none"
           style={[
             styles.toastWrap,
-            { bottom: Math.max(insets.bottom, 16) + 18 },
+            {
+              bottom:
+                Math.max(insets.bottom, 10) + (meta ? 76 : 24),
+            },
           ]}>
           <Text style={styles.toastText}>{toast}</Text>
         </View>
@@ -920,6 +1459,7 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
         threadId={`live-${tid}`}
         floor={activeFloor}
         onClose={() => setActiveFloorId(null)}
+        onSendLiveSubReply={handleSendLiveSubReply}
       />
 
       <ImageViewerModal
@@ -928,7 +1468,7 @@ export function LiveThreadView({ tid }: LiveThreadViewProps) {
         initialIndex={viewer.index}
         onClose={() => setViewer((v) => ({ ...v, visible: false }))}
       />
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -1102,6 +1642,36 @@ const styles = StyleSheet.create({
     paddingVertical: 32,
     alignItems: 'center',
   },
+  skeletonWrap: {
+    gap: 10,
+  },
+  loadingPillCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 11,
+    borderRadius: RADIUS.card,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  skeletonHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  skeletonAvatar: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+  },
+  skeletonMeta: {
+    flex: 1,
+    gap: 6,
+  },
+  skeletonBar: {
+    height: 11,
+    borderRadius: 5,
+  },
   floorOuter: {
     gap: 8,
   },
@@ -1128,8 +1698,48 @@ const styles = StyleSheet.create({
     paddingLeft: 42,
   },
   floorMedia: {
-    paddingLeft: 42,
+    marginTop: 2,
     gap: 8,
+  },
+  floorActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  replyBar: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 14,
+    paddingTop: 9,
+    gap: 6,
+  },
+  replyEmojiRow: {
+    paddingBottom: 2,
+  },
+  replyInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  replyEmojiBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  replyInput: {
+    flex: 1,
+    height: 38,
+    borderRadius: RADIUS.pill,
+    paddingHorizontal: 14,
+    fontSize: 14.5,
+  },
+  replySendBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   subBox: {
     marginLeft: 42,

@@ -45,7 +45,8 @@ export function ForumAvatar({
           source={{ uri }}
           style={{ width: size, height: size, borderRadius }}
           contentFit="cover"
-          transition={160}
+          cachePolicy="memory-disk"
+          transition={0}
           onError={() => setImgFailed(true)}
         />
       ) : (

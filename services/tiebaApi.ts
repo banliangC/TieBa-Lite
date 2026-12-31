@@ -56,7 +56,10 @@ export function buildPortraitUrl(raw: unknown): string {
   ) {
     return normHttpsUrl(trimmed);
   }
-  return `https://himg.bdimg.com/sys/portrait/item/${trimmed}`;
+  // 去掉 ?t= 时间戳参数，保证列表接口和详情接口共享同一个头像缓存 key，避免进帖重下闪烁
+  const portraitId = trimmed.split('?')[0].trim();
+  if (!portraitId) return '';
+  return `https://himg.bdimg.com/sys/portrait/item/${portraitId}`;
 }
 
 export function formatRelativeTime(unixSeconds?: number): string {
@@ -86,6 +89,29 @@ interface RawRichPart {
   origin_src?: string;
   big_cdn_src?: string;
   link?: string;
+  width?: number | string;
+  height?: number | string;
+  bsize?: string;
+}
+
+function parseMediaAspectRatio(
+  rawWidth: unknown,
+  rawHeight: unknown,
+  rawBsize?: unknown
+): number {
+  let w = Number(rawWidth || 0);
+  let h = Number(rawHeight || 0);
+  if ((!(w > 0) || !(h > 0)) && typeof rawBsize === 'string') {
+    const parts = rawBsize.split(',');
+    if (parts.length === 2) {
+      w = Number(parts[0].trim()) || 0;
+      h = Number(parts[1].trim()) || 0;
+    }
+  }
+  if (w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h)) {
+    return Math.min(3.2, Math.max(0.32, w / h));
+  }
+  return 4 / 3;
 }
 
 function parseRichParts(parts: unknown, prefix: string): {
@@ -117,7 +143,7 @@ function parseRichParts(parts: unknown, prefix: string): {
           bgSecondary: '#D1D5DB',
           accent: '#1F2937',
           icon: 'camera',
-          aspectRatio: 4 / 3,
+          aspectRatio: parseMediaAspectRatio(p.width, p.height, p.bsize),
         });
       }
       return;
@@ -142,8 +168,9 @@ function parseThreadMedia(rawItem: Record<string, unknown>, tid: string): TiebaM
   if (!Array.isArray(list)) return [];
   const out: TiebaMedia[] = [];
   list.forEach((m, idx) => {
-    if (!m || typeof m !== 'object' || out.length >= 3) return;
+    if (!m || typeof m !== 'object' || out.length >= 9) return;
     const obj = m as Record<string, unknown>;
+    // 优先使用未裁切的 big_pic / origin_pic（small_pic 会被服务端 crop 成固定比例）
     const uri = normHttps(
       obj.big_pic || obj.origin_pic || obj.src_pic || obj.small_pic || obj.src
     );
@@ -157,7 +184,7 @@ function parseThreadMedia(rawItem: Record<string, unknown>, tid: string): TiebaM
       bgSecondary: '#D1D5DB',
       accent: '#1F2937',
       icon: 'camera',
-      aspectRatio: 4 / 3,
+      aspectRatio: parseMediaAspectRatio(obj.width, obj.height, obj.bsize),
     });
   });
   return out;
@@ -174,6 +201,7 @@ export interface LiveThreadResult {
   title: string;
   forumName: string;
   forumId: string;
+  numericForumId: string;
   forumAvatarUrl: string;
   mainAuthor: string;
   mainAvatarChar: string;
@@ -285,6 +313,7 @@ export async function fetchLiveForum(
   const forumName = String(rawForum.name || cleanKw);
   const forum: TiebaForum = {
     id: `live-kw-${forumName}`,
+    numericId: rawForum.id ? String(rawForum.id) : undefined,
     name: forumName,
     category: '生活',
     slogan: String(rawForum.slogan || '百度贴吧实时讨论区'),
@@ -315,7 +344,11 @@ export async function fetchLiveForum(
 
     const authorObj = (t.author ?? {}) as Record<string, unknown>;
     const authorName = String(
-      authorObj.name_show || authorObj.show_nickname || authorObj.user_name || authorObj.name || '贴吧用户'
+      authorObj.show_nickname ||
+        authorObj.name_show ||
+        authorObj.name ||
+        authorObj.user_name ||
+        '贴吧用户'
     );
     const createdUnix = Number(t.create_time || 0);
     const lastUnix = Number(t.last_time_int || t.create_time || 0);
@@ -416,8 +449,8 @@ export function parsePbDataJson(
     unknown
   >;
   const mainAuthor = String(
-    firstAuthorObj.name_show ||
-      firstAuthorObj.show_nickname ||
+    firstAuthorObj.show_nickname ||
+      firstAuthorObj.name_show ||
       firstAuthorObj.name ||
       firstAuthorObj.user_name ||
       '楼主'
@@ -433,8 +466,8 @@ export function parsePbDataJson(
     const pid = String(p.id || `${cleanTid}-${page}-${idx}`);
     const aObj = (p.author ?? {}) as Record<string, unknown>;
     const authorName = String(
-      aObj.name_show ||
-        aObj.show_nickname ||
+      aObj.show_nickname ||
+        aObj.name_show ||
         aObj.name ||
         aObj.user_name ||
         '吧友'
@@ -445,7 +478,7 @@ export function parsePbDataJson(
       const sObj = (sr ?? {}) as Record<string, unknown>;
       const sAuthor = (sObj.author ?? {}) as Record<string, unknown>;
       const sName = String(
-        sAuthor.name_show || sAuthor.show_nickname || sAuthor.name || '吧友'
+        sAuthor.show_nickname || sAuthor.name_show || sAuthor.name || '吧友'
       );
       const sParsed = parseRichParts(sObj.content, `${pid}-sr-${sIdx}`);
       return {
@@ -521,6 +554,7 @@ export function parsePbDataJson(
     title,
     forumName,
     forumId: `live-kw-${forumName}`,
+    numericForumId: rawForum.id ? String(rawForum.id) : '',
     forumAvatarUrl: normHttps(rawForum.avatar),
     mainAuthor,
     mainAvatarChar: mainAuthor.slice(0, 1) || '楼',

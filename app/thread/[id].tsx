@@ -312,7 +312,7 @@ function DemoThreadDetailScreen({ id }: { id: string }) {
                 <MediaCard
                   key={m.id}
                   media={m}
-                  height={190}
+                  naturalRatio
                   onPress={() =>
                     setViewer({
                       visible: true,

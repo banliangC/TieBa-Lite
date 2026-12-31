@@ -6,6 +6,7 @@ import {
   WIRE_BYTES,
   WIRE_VARINT,
 } from '@/lib/protoWire';
+import { registerTiebaEmoticon } from '@/lib/tiebaEmoticons';
 import {
   buildPortraitUrl,
   formatRelativeTime,
@@ -17,8 +18,13 @@ import type { SubReply, ThreadFloor, TiebaMedia } from '@/types/tieba';
 
 const PROTO_ENDPOINT =
   'https://tiebac.baidu.com/c/f/pb/page?cmd=302001&format=protobuf';
+const PROTO_ADD_POST_ENDPOINT =
+  'https://tiebac.baidu.com/c/c/post/add?cmd=309731&format=protobuf';
+const PROTO_ADD_THREAD_ENDPOINT =
+  'https://tiebac.baidu.com/c/c/thread/add?cmd=309730&format=protobuf';
 const MULTIPART_BOUNDARY = '--------7da3d81520810*';
 const PB_CLIENT_VERSION = '22.9.1.0';
+const PB_POST_CLIENT_VERSION = '12.52.1.0';
 const PB_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/135.0.0.0 Mobile Safari/537.36 tieba/12.64.1.1';
 const DEFAULT_RN = 30;
@@ -69,20 +75,33 @@ function formatEventDay(date: Date): string {
   return `${date.getFullYear()}${date.getMonth() + 1}${date.getDate()}`;
 }
 
-function buildCommonRequest(cuid: string): Uint8Array {
+function buildCommonRequest(
+  cuid: string,
+  opts?: {
+    clientVersion?: string;
+    from?: string;
+    bduss?: string;
+    tbs?: string;
+    stoken?: string;
+  }
+): Uint8Array {
+  const version = opts?.clientVersion || PB_CLIENT_VERSION;
   const now = BigInt(Date.now());
   const w = new ProtoWriter();
   w.writeInt32(1, 2); // _client_type: Android client proto channel
-  w.writeString(2, PB_CLIENT_VERSION); // _client_version (>=22.9 keeps subpost image URLs)
-  w.writeString(6, '1020031h'); // from
+  w.writeString(2, version); // _client_version
+  w.writeString(6, opts?.from || '1020031h'); // from
   w.writeString(7, cuid); // cuid
   w.writeInt64(8, now); // timestamp
   w.writeString(9, 'SM-G9910'); // model
+  if (opts?.bduss) w.writeString(10, opts.bduss); // BDUSS
+  if (opts?.tbs) w.writeString(11, opts.tbs); // tbs
   w.writeInt32(12, 1); // net_type
   w.writeString(24, '1.0.3'); // pversion
   w.writeString(25, '31'); // _os_version
   w.writeString(26, 'samsung'); // brand
   w.writeString(28, '3.0.0'); // lego_lib_version
+  if (opts?.stoken) w.writeString(30, opts.stoken); // stoken
   w.writeString(32, cuid); // cuid_galaxy2
   w.writeString(35, cuid); // c3_aid
   w.writeInt32(37, 1170); // scr_w
@@ -97,7 +116,7 @@ function buildCommonRequest(cuid: string): Uint8Array {
   w.writeString(53, formatEventDay(new Date())); // event_day
   w.writeInt32(55, 1); // cmode
   w.writeInt32(57, 1); // start_type
-  w.writeString(62, `tieba/${PB_CLIENT_VERSION}`); // user_agent
+  w.writeString(62, `tieba/${version}`); // user_agent
   w.writeInt32(63, 1); // personalized_rec_switch
   return w.toBytes();
 }
@@ -780,7 +799,7 @@ function aspectRatioFromDims(w: number, h: number, bsize?: string): number {
   }
   if (width > 0 && height > 0) {
     const ratio = width / height;
-    return Math.min(2.2, Math.max(0.55, ratio));
+    return Math.min(3.2, Math.max(0.32, ratio));
   }
   return 4 / 3;
 }
@@ -814,6 +833,9 @@ function parseContentFragments(
         return;
       }
       case 2: {
+        if (seg.c && seg.text) {
+          registerTiebaEmoticon(seg.c, seg.text);
+        }
         const label = cleanText(seg.c || seg.text);
         if (label) {
           chunks.push(label.startsWith('(') || label.startsWith('[') ? label : `[${label}]`);
@@ -1126,11 +1148,22 @@ export function decodePbPageResponse(
     forum?.avatar || threadInfo?.forumInfo?.avatar || ''
   );
 
+  const numericForumId =
+    (forum?.id && forum.id !== '0' ? forum.id : '') ||
+    (threadInfo?.forumId && threadInfo.forumId !== '0'
+      ? threadInfo.forumId
+      : '') ||
+    (threadInfo?.forumInfo?.id && threadInfo.forumInfo.id !== '0'
+      ? threadInfo.forumInfo.id
+      : '') ||
+    '';
+
   return {
     tid: cleanTid,
     title,
     forumName,
     forumId: `live-kw-${forumName}`,
+    numericForumId,
     forumAvatarUrl,
     mainAuthor: mainUser.name,
     mainAvatarChar: mainUser.name.slice(0, 1) || '楼',
@@ -1237,4 +1270,370 @@ export async function fetchPbPage(
   }
 
   return decodePbPageResponse(bytes, cleanTid, page);
+}
+
+export interface ProtoWriteResult {
+  ok: boolean;
+  message: string;
+  needsLogin?: boolean;
+  needsVerify?: boolean;
+  tid?: string;
+  pid?: string;
+  rawCode?: number;
+}
+
+export interface AddPostProtoOptions {
+  bduss: string;
+  stoken?: string;
+  tbs: string;
+  forumId: string;
+  forumName: string;
+  tid: string;
+  content: string;
+  nameShow?: string;
+  postId?: string;
+  subPostId?: string;
+  replyUserId?: string;
+}
+
+export interface AddThreadProtoOptions {
+  bduss: string;
+  stoken?: string;
+  tbs: string;
+  forumId: string;
+  forumName: string;
+  title: string;
+  content: string;
+  nameShow?: string;
+}
+
+function decodeVcodeInfo(bytes: Uint8Array): { md5: string; picUrl: string } {
+  const r = new ProtoReader(bytes);
+  let md5 = '';
+  let picUrl = '';
+  let f;
+  while ((f = r.nextField())) {
+    if (f.field === 1 && f.wire === WIRE_BYTES) {
+      md5 = r.readString();
+    } else if (f.field === 2 && f.wire === WIRE_BYTES) {
+      picUrl = r.readString();
+    } else {
+      r.skip(f.wire);
+    }
+  }
+  return { md5: md5.trim(), picUrl: picUrl.trim() };
+}
+
+function decodeToastText(bytes: Uint8Array): string {
+  const r = new ProtoReader(bytes);
+  const parts: string[] = [];
+  let f;
+  while ((f = r.nextField())) {
+    if (f.field === 2 && f.wire === WIRE_BYTES) {
+      const cr = new ProtoReader(r.readBytes());
+      let cf;
+      while ((cf = cr.nextField())) {
+        if (cf.field === 1 && cf.wire === WIRE_BYTES) {
+          parts.push(cr.readString());
+        } else {
+          cr.skip(cf.wire);
+        }
+      }
+    } else {
+      r.skip(f.wire);
+    }
+  }
+  return parts.join('').trim();
+}
+
+function decodeWriteResponse(
+  bytes: Uint8Array,
+  toastField: number,
+  successFallback: string
+): ProtoWriteResult {
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    return {
+      ok: false,
+      message: '贴吧返回了压缩数据，当前运行环境未能解压',
+    };
+  }
+
+  const root = new ProtoReader(bytes);
+  let errCode = 0;
+  let errMsg = '';
+  let dataBytes: Uint8Array | null = null;
+  let f;
+  while ((f = root.nextField())) {
+    if (f.field === 1 && f.wire === WIRE_BYTES) {
+      const err = decodeError(root.readBytes());
+      errCode = err.code;
+      errMsg = err.msg;
+    } else if (f.field === 2 && f.wire === WIRE_BYTES) {
+      dataBytes = root.readBytes();
+    } else {
+      root.skip(f.wire);
+    }
+  }
+
+  let tid = '';
+  let pid = '';
+  let msg = '';
+  let toastText = '';
+  let needVcode = false;
+
+  if (dataBytes) {
+    const dr = new ProtoReader(dataBytes);
+    while ((f = dr.nextField())) {
+      if (f.field === 2 && f.wire === WIRE_BYTES) {
+        tid = dr.readString().trim();
+      } else if (f.field === 3 && f.wire === WIRE_BYTES) {
+        pid = dr.readString().trim();
+      } else if (f.field === 5 && f.wire === WIRE_BYTES) {
+        msg = dr.readString().trim();
+      } else if (f.field === 17 && f.wire === WIRE_BYTES) {
+        const vc = decodeVcodeInfo(dr.readBytes());
+        if (vc.picUrl || vc.md5) needVcode = true;
+      } else if (f.field === toastField && f.wire === WIRE_BYTES) {
+        toastText = decodeToastText(dr.readBytes());
+      } else {
+        dr.skip(f.wire);
+      }
+    }
+  }
+
+  const mergedMsg = (errMsg || msg || toastText).trim();
+  const isLoginErr =
+    errCode === 1 ||
+    errCode === 110001 ||
+    errCode === 100001 ||
+    mergedMsg.includes('登录');
+  const isVerifyErr =
+    needVcode ||
+    errCode === 40 ||
+    errCode === 220034 ||
+    mergedMsg.includes('验证') ||
+    mergedMsg.includes('风控');
+
+  if (errCode === 0 && !isVerifyErr) {
+    return {
+      ok: true,
+      message: toastText || msg || successFallback,
+      tid,
+      pid,
+      rawCode: 0,
+    };
+  }
+  if (isLoginErr) {
+    return {
+      ok: false,
+      needsLogin: true,
+      message: `${mergedMsg || '登录已过期，请重新登录百度账号'}（代码 ${errCode}）`,
+      rawCode: errCode,
+    };
+  }
+  if (isVerifyErr) {
+    return {
+      ok: false,
+      needsVerify: true,
+      message: `${mergedMsg || '百度要求先完成滑块或安全验证'}（代码 ${errCode}）`,
+      rawCode: errCode,
+    };
+  }
+  return {
+    ok: false,
+    message: `${mergedMsg || '提交未成功，请稍后重试'}（代码 ${errCode}）`,
+    rawCode: errCode,
+  };
+}
+
+function buildWriteHeaders(
+  cuid: string,
+  bduss: string,
+  stoken?: string
+): Record<string, string> {
+  const cookieParts = [
+    'ka=open',
+    `CUID=${cuid}`,
+    'TBBRAND=SM-G9910',
+    `BDUSS=${bduss}`,
+  ];
+  if (stoken) {
+    cookieParts.push(`STOKEN=${stoken}`);
+  }
+  return {
+    'Content-Type': `multipart/form-data; boundary=${MULTIPART_BOUNDARY}`,
+    'User-Agent': `tieba/${PB_POST_CLIENT_VERSION}`,
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    x_bd_data_type: 'protobuf',
+    Charset: 'UTF-8',
+    cuid,
+    cuid_galaxy2: cuid,
+    cuid_galaxy3: cuid,
+    c3_aid: cuid,
+    Cookie: cookieParts.join('; '),
+  };
+}
+
+export async function addPostProto(
+  opts: AddPostProtoOptions
+): Promise<ProtoWriteResult> {
+  const cleanTid = opts.tid.replace(/[^\d]/g, '');
+  const cleanFid = opts.forumId.replace(/[^\d]/g, '');
+  const cleanKw = opts.forumName.replace(/吧$/, '').trim();
+  const cleanPid = opts.postId && /^\d+$/.test(opts.postId) ? opts.postId : '';
+  const cleanSubPid =
+    opts.subPostId && /^\d+$/.test(opts.subPostId) ? opts.subPostId : '';
+  const cleanReplyUid =
+    opts.replyUserId && /^\d+$/.test(opts.replyUserId) ? opts.replyUserId : '';
+
+  if (!cleanTid || !cleanFid || !cleanKw) {
+    return { ok: false, message: '帖子或贴吧信息不完整，请刷新后重试' };
+  }
+
+  const cuid = getSessionCuid();
+  const reqData = new ProtoWriter();
+  reqData.writeMessage(
+    1,
+    buildCommonRequest(cuid, {
+      clientVersion: PB_POST_CLIENT_VERSION,
+      from: 'tieba',
+      bduss: opts.bduss,
+      tbs: opts.tbs,
+      stoken: opts.stoken,
+    })
+  );
+  reqData.writeString(4, opts.tbs); // tbs
+  reqData.writeString(6, '1'); // anonymous
+  reqData.writeString(7, '0'); // can_no_forum
+  reqData.writeString(8, '0'); // is_feedback
+  reqData.writeString(9, '0'); // takephoto_num
+  reqData.writeString(10, '0'); // entrance_type
+  reqData.writeString(16, '12'); // vcode_tag
+  reqData.writeString(18, '1'); // new_vcode
+  reqData.writeString(19, opts.content); // content
+  if (cleanPid && cleanReplyUid) {
+    reqData.writeString(20, cleanReplyUid); // reply_uid
+  }
+  reqData.writeString(26, cleanFid); // fid
+  if (!cleanPid) {
+    reqData.writeString(28, ''); // v_fid
+    reqData.writeString(29, ''); // v_fname
+    reqData.writeString(32, '0'); // barrage_time
+  }
+  reqData.writeString(30, cleanKw); // kw
+  reqData.writeString(45, cleanTid); // tid
+  if (cleanPid) {
+    reqData.writeString(46, cleanPid); // quote_id
+  }
+  reqData.writeString(47, '0'); // is_twzhibo_thread
+  reqData.writeString(48, '0'); // floor_num
+  if (cleanPid) {
+    reqData.writeString(49, cleanPid); // repostid
+  }
+  if (cleanSubPid) {
+    reqData.writeString(50, cleanSubPid); // sub_post_id
+  }
+  reqData.writeString(51, '0'); // is_ad
+  reqData.writeString(52, '0'); // is_addition
+  reqData.writeString(53, '0'); // is_giftpost
+  if (!cleanPid && !cleanSubPid) {
+    reqData.writeString(55, '13'); // post_from (top-level reply)
+  } else if (!cleanSubPid) {
+    reqData.writeString(55, '0'); // post_from (floor reply)
+  }
+  if (opts.nameShow) {
+    reqData.writeString(58, opts.nameShow); // name_show
+  }
+  reqData.writeString(60, '0'); // is_pictxt
+  reqData.writeInt32(64, 0); // show_custom_figure
+  reqData.writeInt32(67, 0); // is_show_bless
+
+  const wrapper = new ProtoWriter();
+  wrapper.writeMessage(1, reqData.toBytes());
+  const multipartBody = buildMultipartProtoBody(wrapper.toBytes());
+
+  try {
+    const { status, bytes } = await postBinary(
+      PROTO_ADD_POST_ENDPOINT,
+      buildWriteHeaders(cuid, opts.bduss, opts.stoken),
+      multipartBody
+    );
+    if (status < 200 || status >= 300) {
+      return {
+        ok: false,
+        message: `回帖请求失败（HTTP ${status}）`,
+      };
+    }
+    return decodeWriteResponse(bytes, 19, '回复成功');
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : '回帖网络连接失败',
+    };
+  }
+}
+
+export async function addThreadProto(
+  opts: AddThreadProtoOptions
+): Promise<ProtoWriteResult> {
+  const cleanFid = opts.forumId.replace(/[^\d]/g, '');
+  const cleanKw = opts.forumName.replace(/吧$/, '').trim();
+  if (!cleanFid || !cleanKw) {
+    return { ok: false, message: '贴吧信息不完整，请刷新后重试' };
+  }
+
+  const cuid = getSessionCuid();
+  const reqData = new ProtoWriter();
+  reqData.writeMessage(
+    1,
+    buildCommonRequest(cuid, {
+      clientVersion: PB_POST_CLIENT_VERSION,
+      from: 'tieba',
+      bduss: opts.bduss,
+      tbs: opts.tbs,
+      stoken: opts.stoken,
+    })
+  );
+  reqData.writeString(4, opts.tbs); // tbs
+  reqData.writeString(6, '1'); // anonymous
+  reqData.writeString(7, '0'); // can_no_forum
+  reqData.writeString(10, '0'); // entrance_type
+  reqData.writeString(16, '12'); // vcode_tag
+  reqData.writeString(18, '1'); // new_vcode
+  reqData.writeString(19, opts.content); // content
+  reqData.writeString(26, cleanFid); // fid
+  reqData.writeString(27, cleanKw); // kw
+  reqData.writeString(29, '1'); // is_hide
+  reqData.writeString(38, opts.title); // title
+  reqData.writeString(41, '1'); // is_ntitle
+  if (opts.nameShow) {
+    reqData.writeString(75, opts.nameShow); // name_show
+  }
+  reqData.writeString(77, '0'); // is_pictxt
+  reqData.writeInt32(80, 0); // show_custom_figure
+  reqData.writeInt32(87, 0); // is_show_bless
+
+  const wrapper = new ProtoWriter();
+  wrapper.writeMessage(1, reqData.toBytes());
+  const multipartBody = buildMultipartProtoBody(wrapper.toBytes());
+
+  try {
+    const { status, bytes } = await postBinary(
+      PROTO_ADD_THREAD_ENDPOINT,
+      buildWriteHeaders(cuid, opts.bduss, opts.stoken),
+      multipartBody
+    );
+    if (status < 200 || status >= 300) {
+      return {
+        ok: false,
+        message: `发帖请求失败（HTTP ${status}）`,
+      };
+    }
+    return decodeWriteResponse(bytes, 20, '发帖成功');
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : '发帖网络连接失败',
+    };
+  }
 }

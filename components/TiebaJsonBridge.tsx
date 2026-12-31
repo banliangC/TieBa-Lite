@@ -6,7 +6,9 @@ import {
   type WebViewProps,
 } from 'react-native-webview';
 
-import { MOBILE_SAFARI_UA, TIEBA_HOME_URL } from '@/lib/tiebaWebScripts';
+import { MOBILE_SAFARI_UA } from '@/lib/tiebaWebScripts';
+
+const TIEBA_BRIDGE_URL = 'https://tieba.baidu.com/dc/common/tbs';
 
 export interface MoFloorRaw {
   floorNumber: number;
@@ -21,6 +23,35 @@ export interface MoBackfillResult {
   diag: string;
 }
 
+export interface LiveWriteResult {
+  ok: boolean;
+  message: string;
+  needsLogin?: boolean;
+  needsVerify?: boolean;
+  needsInstall?: boolean;
+  tid?: string;
+  pid?: string;
+  rawCode?: number;
+}
+
+export interface LiveReplyParams {
+  tid: string;
+  forumId: string;
+  forumName: string;
+  content: string;
+  nickName?: string;
+  postId?: string;
+  floor?: string;
+  replyPostId?: string;
+}
+
+export interface LiveThreadParams {
+  forumId: string;
+  forumName: string;
+  title: string;
+  content: string;
+}
+
 export interface TiebaJsonBridgeHandle {
   fetchPath: (path: string) => Promise<Record<string, unknown>>;
   fetchMoFloors: (
@@ -28,6 +59,8 @@ export interface TiebaJsonBridgeHandle {
     offset: number,
     onlyLZ: boolean
   ) => Promise<MoBackfillResult>;
+  postReply: (params: LiveReplyParams) => Promise<LiveWriteResult>;
+  postThread: (params: LiveThreadParams) => Promise<LiveWriteResult>;
 }
 
 interface PendingReq {
@@ -211,6 +244,284 @@ true;`;
 true;`;
   };
 
+  const makeReplyJs = (id: string, p: LiveReplyParams) => {
+    const cleanTid = p.tid.replace(/[^\d]/g, '');
+    const cleanFid = (p.forumId || '').replace(/[^\d]/g, '');
+    const cleanKw = (p.forumName || '').replace(/吧$/, '').trim();
+    return `
+(function() {
+  var ID = ${JSON.stringify(id)};
+  var TID = ${JSON.stringify(cleanTid)};
+  var FID = ${JSON.stringify(cleanFid)};
+  var KW = ${JSON.stringify(cleanKw)};
+  var CONTENT = ${JSON.stringify(p.content)};
+  var NICK = ${JSON.stringify(p.nickName || '')};
+  var PID = ${JSON.stringify(p.postId || '')};
+  var FLOOR = ${JSON.stringify(p.floor || '')};
+  var LZL_ID = ${JSON.stringify(p.replyPostId || '')};
+
+  function done(res) {
+    window.ReactNativeWebView.postMessage(JSON.stringify({
+      type: 'qingba_bridge_res',
+      id: ID,
+      ok: true,
+      kind: 'write',
+      write: res
+    }));
+  }
+
+  function encodeForm(obj) {
+    var pairs = [];
+    for (var k in obj) {
+      if (obj.hasOwnProperty(k) && obj[k] !== undefined && obj[k] !== null && obj[k] !== '') {
+        pairs.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(obj[k])));
+      }
+    }
+    return pairs.join('&');
+  }
+
+  async function fetchAuthTbs() {
+    var r1 = await fetch('/dc/common/tbs', { method: 'GET', credentials: 'include' });
+    var t1 = await r1.text();
+    if (t1 && t1.trim().charAt(0) !== '<') {
+      try {
+        var j1 = JSON.parse(t1);
+        var login1 = Number(j1.is_login) === 1 || j1.is_login === true;
+        if (login1 && j1.tbs) {
+          return { ok: true, tbs: String(j1.tbs) };
+        }
+        if (j1.is_login === 0 || j1.is_login === false) {
+          return { ok: false, needsLogin: true, detail: 'tbs_login=0' };
+        }
+      } catch (e1) {}
+    }
+    var r2 = await fetch('/mo/q/newmoindex', { method: 'GET', credentials: 'include' });
+    var t2 = await r2.text();
+    if (t2 && t2.trim().charAt(0) !== '<') {
+      try {
+        var j2 = JSON.parse(t2);
+        var d2 = j2 && j2.data ? j2.data : {};
+        var login2 = Number(d2.is_login) === 1 || d2.is_login === true || (j2.no === 0 && d2.is_login !== 0 && d2.is_login !== false);
+        if (login2 && d2.tbs) {
+          return { ok: true, tbs: String(d2.tbs) };
+        }
+        return { ok: false, needsLogin: true, detail: 'idx_no=' + j2.no };
+      } catch (e2) {}
+    }
+    return { ok: false, needsLogin: true, detail: 'st=' + r1.status + '/' + r2.status };
+  }
+
+  async function run() {
+    try {
+      if (String(location.hostname || '').indexOf('tieba.baidu.com') === -1) {
+        done({ ok: false, message: '当前连接不在贴吧域名下（' + String(location.hostname || 'unknown') + '），请重试' });
+        return;
+      }
+      var auth = await fetchAuthTbs();
+      if (!auth.ok || !auth.tbs) {
+        done({
+          ok: false,
+          needsLogin: true,
+          message: '百度账号尚未登录或登录已过期，请先重新登录（' + (auth.detail || '未登录') + '）'
+        });
+        return;
+      }
+      var now = Date.now();
+      var fields = {
+        co: CONTENT,
+        _t: now,
+        tag: '11',
+        upload_img_info: '',
+        fid: FID,
+        src: '1',
+        word: KW,
+        tbs: auth.tbs,
+        z: TID,
+        lp: '6026',
+        nick_name: NICK
+      };
+      if (PID) fields.pid = PID;
+      if (FLOOR) fields.floor = FLOOR;
+      if (LZL_ID) fields.lzl_id = LZL_ID;
+
+      var rr = await fetch('/mo/q/apubpost?_t=' + now, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+          'Accept': 'application/json, text/plain, */*'
+        },
+        body: encodeForm(fields)
+      });
+      var rt = await rr.text();
+      if (!rt || rt.trim().charAt(0) === '<') {
+        done({ ok: false, needsVerify: true, message: '百度要求先完成安全验证（HTTP ' + rr.status + '），请点「去官方页确认」' });
+        return;
+      }
+      var rj = JSON.parse(rt);
+      var code = typeof rj.no === 'number' ? rj.no : (typeof rj.err_code === 'number' ? rj.err_code : (typeof rj.error_code === 'number' ? rj.error_code : 0));
+      var errText = String(rj.error || rj.errmsg || rj.msg || '').trim();
+      var dataObj = rj.data && typeof rj.data === 'object' ? rj.data : {};
+      var needVerify = Boolean(dataObj.need_vcode || dataObj.captcha || dataObj.vcode || errText.indexOf('验证') !== -1 || errText.indexOf('风控') !== -1 || code === 220034 || code === 40);
+      if (code === 0 && !needVerify) {
+        done({ ok: true, message: '回复成功', pid: String(dataObj.pid || dataObj.post_id || ''), rawCode: 0 });
+        return;
+      }
+      if (code === 1 || code === 110001 || errText.indexOf('登录') !== -1) {
+        done({ ok: false, needsLogin: true, message: (errText || '登录已过期，请重新登录百度账号') + '（代码 ' + code + '）', rawCode: code });
+        return;
+      }
+      if (needVerify) {
+        done({ ok: false, needsVerify: true, message: (errText || '百度要求完成滑块或安全验证后再发送') + '（代码 ' + code + '）', rawCode: code });
+        return;
+      }
+      done({ ok: false, message: (errText || '回复未成功') + '（代码 ' + code + '，HTTP ' + rr.status + '）', rawCode: code });
+    } catch (err) {
+      done({ ok: false, message: '回帖请求出错：' + String(err && err.message ? err.message : err) });
+    }
+  }
+  run();
+})();
+true;`;
+  };
+
+  const makeThreadJs = (id: string, p: LiveThreadParams) => {
+    const cleanFid = (p.forumId || '').replace(/[^\d]/g, '');
+    const cleanKw = (p.forumName || '').replace(/吧$/, '').trim();
+    return `
+(function() {
+  var ID = ${JSON.stringify(id)};
+  var FID = ${JSON.stringify(cleanFid)};
+  var KW = ${JSON.stringify(cleanKw)};
+  var TITLE = ${JSON.stringify(p.title)};
+  var CONTENT = ${JSON.stringify(p.content)};
+
+  function done(res) {
+    window.ReactNativeWebView.postMessage(JSON.stringify({
+      type: 'qingba_bridge_res',
+      id: ID,
+      ok: true,
+      kind: 'write',
+      write: res
+    }));
+  }
+
+  function encodeForm(obj) {
+    var pairs = [];
+    for (var k in obj) {
+      if (obj.hasOwnProperty(k) && obj[k] !== undefined && obj[k] !== null) {
+        pairs.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(obj[k])));
+      }
+    }
+    return pairs.join('&');
+  }
+
+  async function fetchAuthTbs() {
+    var r1 = await fetch('/dc/common/tbs', { method: 'GET', credentials: 'include' });
+    var t1 = await r1.text();
+    if (t1 && t1.trim().charAt(0) !== '<') {
+      try {
+        var j1 = JSON.parse(t1);
+        var login1 = Number(j1.is_login) === 1 || j1.is_login === true;
+        if (login1 && j1.tbs) {
+          return { ok: true, tbs: String(j1.tbs) };
+        }
+        if (j1.is_login === 0 || j1.is_login === false) {
+          return { ok: false, needsLogin: true, detail: 'tbs_login=0' };
+        }
+      } catch (e1) {}
+    }
+    var r2 = await fetch('/mo/q/newmoindex', { method: 'GET', credentials: 'include' });
+    var t2 = await r2.text();
+    if (t2 && t2.trim().charAt(0) !== '<') {
+      try {
+        var j2 = JSON.parse(t2);
+        var d2 = j2 && j2.data ? j2.data : {};
+        var login2 = Number(d2.is_login) === 1 || d2.is_login === true || (j2.no === 0 && d2.is_login !== 0 && d2.is_login !== false);
+        if (login2 && d2.tbs) {
+          return { ok: true, tbs: String(d2.tbs) };
+        }
+        return { ok: false, needsLogin: true, detail: 'idx_no=' + j2.no };
+      } catch (e2) {}
+    }
+    return { ok: false, needsLogin: true, detail: 'st=' + r1.status + '/' + r2.status };
+  }
+
+  async function run() {
+    try {
+      if (String(location.hostname || '').indexOf('tieba.baidu.com') === -1) {
+        done({ ok: false, message: '当前连接不在贴吧域名下（' + String(location.hostname || 'unknown') + '），请重试' });
+        return;
+      }
+      var auth = await fetchAuthTbs();
+      if (!auth.ok || !auth.tbs) {
+        done({
+          ok: false,
+          needsLogin: true,
+          message: '百度账号尚未登录或登录已过期，请先重新登录（' + (auth.detail || '未登录') + '）'
+        });
+        return;
+      }
+      var fields = {
+        ie: 'utf-8',
+        kw: KW,
+        fid: FID,
+        tid: '0',
+        vcode_md5: '',
+        floor_num: '0',
+        rich_text: '1',
+        tbs: auth.tbs,
+        content: CONTENT,
+        title: TITLE,
+        files: '[]',
+        anonymous: '1',
+        new_vcode: '1',
+        tag: '11',
+        name_show: ''
+      };
+      var rr = await fetch('/f/commit/thread/add', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          'X-Requested-With': 'XMLHttpRequest',
+          'Accept': 'application/json, text/plain, */*'
+        },
+        body: encodeForm(fields)
+      });
+      var rt = await rr.text();
+      if (!rt || rt.trim().charAt(0) === '<') {
+        done({ ok: false, needsVerify: true, message: '百度要求先完成安全验证（HTTP ' + rr.status + '），请点「去官方页发帖」完成确认' });
+        return;
+      }
+      var rj = JSON.parse(rt);
+      var code = typeof rj.no === 'number' ? rj.no : (typeof rj.err_code === 'number' ? rj.err_code : (typeof rj.error_code === 'number' ? rj.error_code : 0));
+      var errText = String(rj.error || rj.errmsg || rj.msg || '').trim();
+      var dataObj = rj.data && typeof rj.data === 'object' ? rj.data : {};
+      var needVerify = Boolean(dataObj.need_vcode || dataObj.captcha || dataObj.vcode || errText.indexOf('验证') !== -1 || errText.indexOf('风控') !== -1 || code === 220034 || code === 40);
+      if (code === 0 && !needVerify) {
+        done({ ok: true, message: '发帖成功', tid: String(dataObj.tid || dataObj.thread_id || ''), rawCode: 0 });
+        return;
+      }
+      if (code === 1 || code === 110001 || errText.indexOf('登录') !== -1) {
+        done({ ok: false, needsLogin: true, message: (errText || '登录已过期，请重新登录百度账号') + '（代码 ' + code + '）', rawCode: code });
+        return;
+      }
+      if (needVerify) {
+        done({ ok: false, needsVerify: true, message: (errText || '百度要求完成滑块或安全验证后再发送') + '（代码 ' + code + '）', rawCode: code });
+        return;
+      }
+      done({ ok: false, message: (errText || '发帖未成功') + '（代码 ' + code + '，HTTP ' + rr.status + '）', rawCode: code });
+    } catch (err) {
+      done({ ok: false, message: '发帖请求出错：' + String(err && err.message ? err.message : err) });
+    }
+  }
+  run();
+})();
+true;`;
+  };
+
   useImperativeHandle(ref, () => ({
     fetchPath: (path: string) =>
       enqueueJs((id) => makeJsonJs(id, path)) as Promise<
@@ -220,6 +531,10 @@ true;`;
       enqueueJs((id) =>
         makeMoJs(id, tid, offset, onlyLZ)
       ) as Promise<MoBackfillResult>,
+    postReply: (params: LiveReplyParams) =>
+      enqueueJs((id) => makeReplyJs(id, params)) as Promise<LiveWriteResult>,
+    postThread: (params: LiveThreadParams) =>
+      enqueueJs((id) => makeThreadJs(id, params)) as Promise<LiveWriteResult>,
   }));
 
   const handleLoadEnd = () => {
@@ -234,10 +549,11 @@ true;`;
         type?: string;
         id?: string;
         ok?: boolean;
-        kind?: 'json' | 'mo';
+        kind?: 'json' | 'mo' | 'write';
         text?: string;
         floors?: MoFloorRaw[];
         diag?: string;
+        write?: LiveWriteResult;
         error?: string;
       };
       if (msg.type !== 'qingba_bridge_res' || !msg.id) return;
@@ -248,6 +564,13 @@ true;`;
 
       if (!msg.ok) {
         pending.reject(new Error(msg.error || 'REQUEST_FAILED'));
+        return;
+      }
+
+      if (msg.kind === 'write') {
+        pending.resolve(
+          msg.write ?? { ok: false, message: '提交响应为空，请重试' }
+        );
         return;
       }
 
@@ -277,7 +600,7 @@ true;`;
     <View pointerEvents="none" style={styles.hiddenOuter}>
       <TypedWebView
         ref={webRef}
-        source={{ uri: TIEBA_HOME_URL }}
+        source={{ uri: TIEBA_BRIDGE_URL }}
         userAgent={MOBILE_SAFARI_UA}
         sharedCookiesEnabled
         thirdPartyCookiesEnabled

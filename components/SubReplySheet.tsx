@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -15,15 +16,27 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { EmojiBar } from '@/components/EmojiBar';
 import { ForumAvatar, LevelBadge } from '@/components/ForumBadge';
+import { RichTiebaText } from '@/components/RichTiebaText';
+import type { LiveWriteResult } from '@/services/tiebaWriteService';
 import { useApp } from '@/store/AppContext';
 import { RADIUS } from '@/theme/palette';
 import type { ThreadFloor } from '@/types/tieba';
+
+export interface ReplyTarget {
+  name: string;
+  id?: string;
+  userId?: string;
+}
 
 interface SubReplySheetProps {
   visible: boolean;
   threadId: string;
   floor: ThreadFloor | null;
   onClose: () => void;
+  onSendLiveSubReply?: (
+    text: string,
+    replyTo?: ReplyTarget
+  ) => Promise<LiveWriteResult>;
 }
 
 export function SubReplySheet({
@@ -31,6 +44,7 @@ export function SubReplySheet({
   threadId,
   floor,
   onClose,
+  onSendLiveSubReply,
 }: SubReplySheetProps) {
   const {
     palette,
@@ -42,17 +56,57 @@ export function SubReplySheet({
   } = useApp();
   const insets = useSafeAreaInsets();
   const [draft, setDraft] = useState('');
-  const [replyTo, setReplyTo] = useState<string | undefined>(undefined);
+  const [replyTo, setReplyTo] = useState<ReplyTarget | undefined>(undefined);
   const [showEmoji, setShowEmoji] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+
+  const isLive = Boolean(onSendLiveSubReply);
+  const floorId = floor?.id ?? '';
+
+  useEffect(() => {
+    setSendError(null);
+    if (!visible) {
+      setReplyTo(undefined);
+      setShowEmoji(false);
+      setSending(false);
+    }
+  }, [visible, floorId]);
 
   if (!floor) return null;
 
-  const handleSend = () => {
-    if (!draft.trim()) return;
-    addSubReply(threadId, floor.id, draft, replyTo);
+  const handleSend = async () => {
+    const trimmed = draft.trim();
+    if (!trimmed || sending) return;
+
+    if (onSendLiveSubReply) {
+      setSending(true);
+      setSendError(null);
+      try {
+        const res = await onSendLiveSubReply(trimmed, replyTo);
+        if (res.ok) {
+          setDraft('');
+          setReplyTo(undefined);
+          setShowEmoji(false);
+          setSendError(null);
+          onClose();
+        } else if (!res.needsLogin && !res.needsVerify && !res.needsInstall) {
+          setSendError(res.message || '回复未成功，请重试');
+        }
+      } catch (e) {
+        setSendError(e instanceof Error ? e.message : '回复失败，请重试');
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
+    addSubReply(threadId, floor.id, trimmed, replyTo?.name);
     setDraft('');
     setReplyTo(undefined);
   };
+
+  const totalSubCount = Math.max(floor.totalSubReplies, floor.subReplies.length);
 
   return (
     <Modal
@@ -90,7 +144,7 @@ export function SubReplySheet({
               { borderBottomColor: palette.separator },
             ]}>
             <Text style={[styles.headerTitle, { color: palette.text }]}>
-              第 {floor.floorNumber} 楼 · 共 {floor.subReplies.length} 条楼中楼
+              第 {floor.floorNumber} 楼 · 共 {totalSubCount} 条楼中楼
             </Text>
             <Pressable
               onPress={onClose}
@@ -158,31 +212,35 @@ export function SubReplySheet({
                   </View>
                 </View>
 
-                <Pressable
-                  onPress={() => toggleLikeFloor(threadId, floor.id)}
-                  style={styles.likeRow}>
-                  <Ionicons
-                    name={floor.isLiked ? 'heart' : 'heart-outline'}
-                    size={16}
-                    color={
-                      floor.isLiked ? palette.danger : palette.textTertiary
-                    }
-                  />
-                  <Text
-                    style={[
-                      styles.likeCount,
-                      {
-                        color: floor.isLiked
-                          ? palette.danger
-                          : palette.textTertiary,
-                      },
-                    ]}>
-                    {floor.likes}
-                  </Text>
-                </Pressable>
+                {!isLive && (
+                  <Pressable
+                    onPress={() => toggleLikeFloor(threadId, floor.id)}
+                    style={styles.likeRow}>
+                    <Ionicons
+                      name={floor.isLiked ? 'heart' : 'heart-outline'}
+                      size={16}
+                      color={
+                        floor.isLiked ? palette.danger : palette.textTertiary
+                      }
+                    />
+                    <Text
+                      style={[
+                        styles.likeCount,
+                        {
+                          color: floor.isLiked
+                            ? palette.danger
+                            : palette.textTertiary,
+                        },
+                      ]}>
+                      {floor.likes}
+                    </Text>
+                  </Pressable>
+                )}
               </View>
 
-              <Text
+              <RichTiebaText
+                text={floor.content}
+                emojiSize={Math.round(18.5 * fontMultiplier)}
                 style={[
                   styles.bodyText,
                   {
@@ -190,9 +248,8 @@ export function SubReplySheet({
                     fontSize: 15 * fontMultiplier,
                     lineHeight: 22 * fontMultiplier,
                   },
-                ]}>
-                {floor.content}
-              </Text>
+                ]}
+              />
             </View>
 
             {/* Sub-replies */}
@@ -223,7 +280,13 @@ export function SubReplySheet({
               floor.subReplies.map((sr) => (
                 <Pressable
                   key={sr.id}
-                  onPress={() => setReplyTo(sr.author.nickname)}
+                  onPress={() =>
+                    setReplyTo({
+                      name: sr.author.nickname,
+                      id: sr.id,
+                      userId: sr.author.id,
+                    })
+                  }
                   style={[
                     styles.subItem,
                     { borderBottomColor: palette.separator },
@@ -261,36 +324,47 @@ export function SubReplySheet({
                           </View>
                         )}
                       </View>
-                      <Pressable
-                        hitSlop={8}
-                        onPress={() =>
-                          toggleLikeSubReply(threadId, floor.id, sr.id)
-                        }
-                        style={styles.likeRow}>
-                        <Ionicons
-                          name={sr.isLiked ? 'heart' : 'heart-outline'}
-                          size={14}
-                          color={
-                            sr.isLiked
-                              ? palette.danger
-                              : palette.textTertiary
+                      {!isLive && (
+                        <Pressable
+                          hitSlop={8}
+                          onPress={() =>
+                            toggleLikeSubReply(threadId, floor.id, sr.id)
                           }
-                        />
-                        <Text
-                          style={[
-                            styles.likeCountSmall,
-                            {
-                              color: sr.isLiked
+                          style={styles.likeRow}>
+                          <Ionicons
+                            name={sr.isLiked ? 'heart' : 'heart-outline'}
+                            size={14}
+                            color={
+                              sr.isLiked
                                 ? palette.danger
-                                : palette.textTertiary,
-                            },
-                          ]}>
-                          {sr.likes}
-                        </Text>
-                      </Pressable>
+                                : palette.textTertiary
+                            }
+                          />
+                          <Text
+                            style={[
+                              styles.likeCountSmall,
+                              {
+                                color: sr.isLiked
+                                  ? palette.danger
+                                  : palette.textTertiary,
+                              },
+                            ]}>
+                            {sr.likes}
+                          </Text>
+                        </Pressable>
+                      )}
                     </View>
 
-                    <Text
+                    <RichTiebaText
+                      text={sr.content}
+                      emojiSize={Math.round(17.5 * fontMultiplier)}
+                      prefix={
+                        sr.replyToName ? (
+                          <Text style={{ color: palette.accent }}>
+                            回复 {sr.replyToName}：
+                          </Text>
+                        ) : null
+                      }
                       style={[
                         styles.subBody,
                         {
@@ -298,14 +372,8 @@ export function SubReplySheet({
                           fontSize: 14.5 * fontMultiplier,
                           lineHeight: 20.5 * fontMultiplier,
                         },
-                      ]}>
-                      {sr.replyToName ? (
-                        <Text style={{ color: palette.accent }}>
-                          回复 {sr.replyToName}：
-                        </Text>
-                      ) : null}
-                      {sr.content}
-                    </Text>
+                      ]}
+                    />
                     <Text
                       style={[
                         styles.metaText,
@@ -328,11 +396,16 @@ export function SubReplySheet({
                 backgroundColor: palette.surface,
               },
             ]}>
+            {sendError ? (
+              <Text style={[styles.sendErrorText, { color: palette.danger }]}>
+                {sendError}
+              </Text>
+            ) : null}
             {replyTo && (
               <View style={styles.replyingHint}>
                 <Text
                   style={[styles.replyingText, { color: palette.accent }]}>
-                  正在回复：{replyTo}
+                  正在回复：{replyTo.name}
                 </Text>
                 <Pressable onPress={() => setReplyTo(undefined)}>
                   <Text
@@ -354,6 +427,7 @@ export function SubReplySheet({
                   triggerHaptic('light');
                   setShowEmoji((v) => !v);
                 }}
+                disabled={sending}
                 hitSlop={6}
                 style={[
                   styles.emojiToggle,
@@ -372,10 +446,11 @@ export function SubReplySheet({
               <TextInput
                 value={draft}
                 onChangeText={setDraft}
+                editable={!sending}
                 placeholder={
                   replyTo
-                    ? `回复 ${replyTo}...（本地演示）`
-                    : `回复第 ${floor.floorNumber} 楼...（本地演示）`
+                    ? `回复 ${replyTo.name}...${isLive ? '' : '（本地演示）'}`
+                    : `回复第 ${floor.floorNumber} 楼...${isLive ? '' : '（本地演示）'}`
                 }
                 placeholderTextColor={palette.textTertiary}
                 style={[
@@ -390,20 +465,25 @@ export function SubReplySheet({
               />
               <Pressable
                 onPress={handleSend}
-                disabled={!draft.trim()}
+                disabled={!draft.trim() || sending}
                 style={[
                   styles.sendBtn,
                   {
-                    backgroundColor: draft.trim()
-                      ? palette.accent
-                      : palette.inputBg,
+                    backgroundColor:
+                      draft.trim() && !sending
+                        ? palette.accent
+                        : palette.inputBg,
                   },
                 ]}>
-                <Ionicons
-                  name="arrow-up"
-                  size={18}
-                  color={draft.trim() ? '#FFFFFF' : palette.textTertiary}
-                />
+                {sending ? (
+                  <ActivityIndicator size="small" color={palette.accent} />
+                ) : (
+                  <Ionicons
+                    name="arrow-up"
+                    size={18}
+                    color={draft.trim() ? '#FFFFFF' : palette.textTertiary}
+                  />
+                )}
               </Pressable>
             </View>
           </View>
@@ -572,6 +652,11 @@ const styles = StyleSheet.create({
   replyingText: {
     fontSize: 12,
     fontWeight: '500',
+  },
+  sendErrorText: {
+    fontSize: 12,
+    lineHeight: 17,
+    paddingHorizontal: 4,
   },
   inputRow: {
     flexDirection: 'row',

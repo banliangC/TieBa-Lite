@@ -5,21 +5,21 @@ import { useApp } from '@/store/AppContext';
 import { RADIUS } from '@/theme/palette';
 
 const QUICK_ITEMS = [
-  '[滑稽]',
-  '[笑哭]',
-  '[点赞]',
-  '[吃瓜]',
-  '[捂脸]',
-  '[喝茶]',
-  '[蹲一个]',
-  '[牛啊]',
-  '👍',
+  '😏',
   '😂',
+  '👍',
+  '🍉',
+  '🤦',
+  '☕',
+  '🤣',
+  '🔥',
   '😄',
   '❤️',
-  '🔥',
-  '☕',
-  '🐱',
+  '🤔',
+  '😭',
+  '😎',
+  '🥺',
+  '🙏',
   '✨',
 ];
 
@@ -64,12 +64,12 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   chip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5.5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
     borderRadius: RADIUS.pill,
   },
   text: {
-    fontSize: 13,
-    fontWeight: '500',
+    fontSize: 19,
+    lineHeight: 22,
   },
 });

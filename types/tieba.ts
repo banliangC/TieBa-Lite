@@ -36,6 +36,7 @@ export interface TiebaMedia {
 
 export interface TiebaForum {
   id: string;
+  numericId?: string;
   name: string;
   category: '数码' | '游戏' | '生活' | '影音' | '学习';
   slogan: string;
